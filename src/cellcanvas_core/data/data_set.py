@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
-from typing import Dict, List, Union
+from typing import Dict, List, Sequence, Union
 
 import dask.array as da
+import numpy as np
 import zarr
 from zarr import Array
 
@@ -19,6 +20,50 @@ def _lazy(value):
     if isinstance(value, Array):
         return da.from_zarr(value)
     return da.asarray(value)
+
+
+def _stride(value):
+    """A feature stride as three positive integers (z, y, x)."""
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        value = (value,) * 3
+    try:
+        stride = tuple(int(v) for v in value)
+        exact = all(int(v) == v and not isinstance(v, bool) for v in value)
+    except (TypeError, ValueError):
+        stride, exact = (), False
+    if len(stride) != 3 or not exact or any(v < 1 for v in stride):
+        raise ValueError("feature_stride must be one or three positive integers (z, y, x)")
+    return stride
+
+
+def _stored_stride(arrays):
+    """The stride recorded in the feature arrays' attributes, or 1.
+
+    A feature writer records it as ``attrs["cellcanvas"]["feature_stride"]``.
+    """
+    found = {
+        _stride(a.attrs.get("cellcanvas", {}).get("feature_stride", 1)) for a in arrays
+    }
+    if len(found) > 1:
+        raise ValueError("Feature arrays of one dataset must record the same feature_stride")
+    return found.pop()
+
+
+def _cell_labels(block, stride):
+    """The painted label nearest the centre of each stride-sized cell of a block.
+
+    0 where a cell has no positive voxel. Voxels at the same distance from the
+    centre are taken in (z, y, x) order. The block must hold whole cells.
+    """
+    cells = tuple(n // s for n, s in zip(block.shape, stride, strict=True))
+    shape = tuple(v for pair in zip(cells, stride, strict=True) for v in pair)
+    # (cells, voxels of the cell), nearest to the centre first
+    x = block.reshape(shape).transpose(0, 2, 4, 1, 3, 5).reshape(*cells, -1)
+    offsets = np.indices(stride).reshape(3, -1).T
+    distance = ((offsets - (np.asarray(stride) - 1) / 2) ** 2).sum(1)
+    x = x[..., np.argsort(distance, kind="stable")]
+    first = np.argmax(x > 0, axis=-1)  # 0 when none is positive: that voxel is 0
+    return np.take_along_axis(x, first[..., None], axis=-1)[..., 0]
 
 
 def _open_annotations(path, shape, create, level, expected, grouped=False):
@@ -61,6 +106,17 @@ class DataSet:
     D is the classifier feature width, distinct from image channels C.
     Two-dimensional images retain a singleton Z axis. No time or batch axis
     is stored here; model adapters add a leading batch axis to images.
+
+    Features may lie on a coarser grid than the image. With
+    ``feature_stride = (sz, sy, sx)``, feature cell ``(k, j, i)`` describes
+    the image voxels ``[k*sz, (k+1)*sz) x [j*sy, (j+1)*sy) x [i*sx, (i+1)*sx)``
+    and every feature array has ``ceil(image / stride)`` cells per axis (the
+    last cell of an axis can cover fewer voxels). All feature arrays of a
+    dataset share the stride. Labels and segmentation always have the image
+    shape; training uses one row per painted cell (`feature_labels`: the
+    painted label nearest the cell's centre) and
+    `SemanticSegmentationManager.predict_to_segmentation` writes each cell's
+    class to all of its voxels.
     """
 
     image: Array
@@ -70,8 +126,10 @@ class DataSet:
     feature_axis: int = 0
     image_metadata: Dict = field(default_factory=dict)
     image_level: int = 0
+    feature_stride: Union[int, Sequence[int]] = 1
 
     def __post_init__(self):
+        self.feature_stride = _stride(self.feature_stride)
         if self.image.ndim != 4 or any(size == 0 for size in self.image.shape):
             raise ValueError("Images must have nonempty (C, Z, Y, X) axes")
         spatial_shape = self.image.shape[1:]
@@ -84,10 +142,45 @@ class DataSet:
             if not -values.ndim <= self.feature_axis < values.ndim:
                 raise ValueError("feature_axis is outside the feature array")
             spatial = values.shape[:axis] + values.shape[axis + 1:]
-            if spatial != spatial_shape or values.shape[axis] == 0:
-                raise ValueError(f"Feature {name} does not match the image shape")
+            if spatial != self.feature_shape or values.shape[axis] == 0:
+                raise ValueError(
+                    f"Feature {name} does not match the image shape: spatial axes {spatial}, "
+                    f"expected {self.feature_shape} for feature_stride {self.feature_stride}"
+                )
         if self.labels.shape != spatial_shape or self.segmentation.shape != spatial_shape:
             raise ValueError("Labels and segmentation must match the image spatial shape (Z, Y, X)")
+
+    @property
+    def feature_shape(self):
+        """(Z, Y, X) cells of the feature grid: ``ceil(image / feature_stride)``."""
+        return tuple(-(-n // s) for n, s in zip(self.image.shape[1:], self.feature_stride, strict=True))
+
+    @property
+    def feature_labels(self) -> da.Array:
+        """Lazy painted labels on the feature grid, one per feature cell.
+
+        With ``feature_stride`` 1 these are the labels themselves. Otherwise a
+        cell holds the painted label nearest its centre (0 where none of its
+        voxels is painted), so a stroke on one slice or a thin stroke still
+        labels the cells it crosses, and a class thinner than a cell keeps
+        its share of the rows: it gets the cells whose centre it covers,
+        where a majority vote would give them all to the class around it.
+        """
+        labels = _lazy(self.labels)
+        if self.feature_stride == (1, 1, 1):
+            return labels
+        pad = [(0, c * s - n) for n, c, s in
+               zip(labels.shape, self.feature_shape, self.feature_stride, strict=True)]
+        if any(after for _, after in pad):
+            labels = da.pad(labels, pad, mode="constant", constant_values=0)
+        # every block must hold whole cells
+        labels = labels.rechunk(tuple(
+            max(s, -(-c[0] // s) * s) for c, s in zip(labels.chunks, self.feature_stride, strict=True)
+        ))
+        chunks = tuple(tuple(n // s for n in c)
+                       for c, s in zip(labels.chunks, self.feature_stride, strict=True))
+        return labels.map_blocks(_cell_labels, self.feature_stride, chunks=chunks,
+                                 dtype=labels.dtype, meta=np.empty((0, 0, 0), labels.dtype))
 
     @property
     def spatial_transform(self) -> SpatialTransform:
@@ -124,8 +217,12 @@ class DataSet:
         make_missing_datasets: bool = False,
         feature_axis: int = 0,
         image_level: int = 0,
+        feature_stride=None,
     ):
         """Create a DataSet from a set of paths.
+
+        ``feature_stride`` None reads the stride the feature arrays record in
+        ``attrs["cellcanvas"]["feature_stride"]`` (1 when they record none).
 
         todo: add ability to create missing labels/segmentations
         """
@@ -137,6 +234,8 @@ class DataSet:
         if isinstance(features_path, str):
             features_path = [features_path]
         features = {path: zarr.open_array(path, mode="r") for path in features_path}
+        if feature_stride is None:
+            feature_stride = _stored_stride(list(features.values()))
 
         # get the labels
         labels = _open_annotations(
@@ -156,6 +255,7 @@ class DataSet:
             feature_axis=feature_axis,
             image_metadata=image_metadata,
             image_level=image_level,
+            feature_stride=feature_stride,
         )
 
     @classmethod
@@ -167,8 +267,12 @@ class DataSet:
         segmentation_store,
         feature_axis: int = 0,
         image_level: int = 0,
+        feature_stride=None,
     ):
-        """Create a DataSet from a set of paths.
+        """Create a DataSet from a set of stores.
+
+        ``feature_stride`` None reads the stride the feature array records in
+        ``attrs["cellcanvas"]["feature_stride"]`` (1 when it records none).
 
         todo: add ability to create missing labels/segmentations
         """
@@ -180,6 +284,8 @@ class DataSet:
 
         # get the features
         features = {"features": zarr.open_array(features_store, mode="r")}
+        if feature_stride is None:
+            feature_stride = _stored_stride(list(features.values()))
 
         # get the labels
         labels = _open_annotations(labels_store, image.shape[1:], True, image_level,
@@ -199,4 +305,5 @@ class DataSet:
             feature_axis=feature_axis,
             image_metadata=image_metadata,
             image_level=image_level,
+            feature_stride=feature_stride,
         )

@@ -145,7 +145,9 @@ class SemanticSegmentationManager:
     def predict_to_segmentation(self, dataset: DataSet, batch_size=65536):
         """Write positive class labels to the dataset in spatial blocks.
 
-        Model calls and writes contain at most batch_size voxels. Features are
+        Model calls and writes contain at most batch_size voxels (with a
+        ``feature_stride``, at least one feature cell, whose class is written
+        to every voxel it covers). Features are
         read in blocks that follow their dask chunks when a chunk is at most
         256 MiB (otherwise in blocks of about batch_size voxels), so feature
         arrays that share storage chunks have every chunk read once; the next
@@ -163,9 +165,13 @@ class SemanticSegmentationManager:
         if dtype.kind not in "iu":
             raise ValueError("Segmentation storage must use an integer dtype")
         features = dataset.concatenated_features
-        if features.shape[1:] != target.shape:
+        stride = dataset.feature_stride
+        expected = tuple(-(-n // s) for n, s in zip(target.shape, stride, strict=True))
+        if features.shape[1:] != expected:
             raise ValueError("Feature spatial axes must match segmentation storage")
-        blocks = self._read_blocks(features, batch_size)
+        # a feature cell is written to prod(stride) voxels
+        cells = max(1, batch_size // int(np.prod(stride)))
+        blocks = self._read_blocks(features, cells)
         outer = next(blocks, None)
         if outer is None:
             return
@@ -177,7 +183,7 @@ class SemanticSegmentationManager:
                 following = next(blocks, None)  # plan one region ahead only
                 if following is not None:
                     pending = reader.submit(read, following)
-                for inner in self._tiles(block.shape[1:], batch_size):
+                for inner in self._tiles(block.shape[1:], cells):
                     part = block[(slice(None), *inner)]
                     rows = np.moveaxis(part, 0, -1).reshape(-1, part.shape[0])
                     classes = np.asarray(self.model.predict(rows))
@@ -195,11 +201,14 @@ class SemanticSegmentationManager:
                             "after adding one"
                         )
                     region = tuple(
-                        slice(o.start + n.start, o.start + n.stop)
-                        for o, n in zip(outer, inner, strict=True)
+                        slice((o.start + n.start) * s, min((o.start + n.stop) * s, size))
+                        for o, n, s, size in zip(outer, inner, stride, target.shape, strict=True)
                     )
-                    stored = classes.astype(dtype) + 1
-                    target[region] = stored.reshape(part.shape[1:])
+                    stored = (classes.astype(dtype) + 1).reshape(part.shape[1:])
+                    for axis, s in enumerate(stride):
+                        if s > 1:  # each cell's class goes to all of its voxels
+                            stored = np.repeat(stored, s, axis=axis)
+                    target[region] = stored[tuple(slice(0, r.stop - r.start) for r in region)]
                 outer = following
 
     @classmethod

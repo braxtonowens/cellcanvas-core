@@ -18,3 +18,8 @@ Requires Python 3.11+ and Zarr 3. New annotations use Zarr format 3.
   classifier predictions before saving as labels.
 - Features: **DZYX**, where D is feature width. Use `feature_axis=-1` for
   ZYXD inputs. Keep feature order consistent between training and prediction.
+  Features may lie on a coarser grid than the image: pass `feature_stride`
+  (one integer or `(z, y, x)`), or record it in the feature array as
+  `attrs["cellcanvas"]["feature_stride"]`. Each feature array then has
+  `ceil(image / stride)` cells per axis; training uses one row per painted
+  cell (the painted label nearest its centre) and prediction writes a cell's class to every voxel it covers.

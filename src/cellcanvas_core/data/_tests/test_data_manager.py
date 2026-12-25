@@ -22,6 +22,7 @@ class TestDataManager(unittest.TestCase):
             self.concatenated_features
         )
         self.dataset_mock.labels = da.from_array(self.labels)
+        self.dataset_mock.feature_labels = self.dataset_mock.labels
 
     def test_initialization_no_datasets(self):
         manager = DataManager()

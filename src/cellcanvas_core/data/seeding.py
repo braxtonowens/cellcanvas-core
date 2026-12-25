@@ -141,14 +141,18 @@ class SeededDataManager(DataManager):
         )
 
     def seeds(self, dataset: DataSet):
-        """Flat voxel indices (sorted) and (n, d) feature rows of the seeds."""
+        """Flat voxel indices (sorted) and (n, d) feature rows of the seeds.
+
+        The indices are into the feature grid (``dataset.feature_shape``),
+        which is the image grid unless the dataset has a ``feature_stride``.
+        """
         position = next(
             (i for i, d in enumerate(self.datasets) if d is dataset),
             len(self.datasets),
         )
         rng = np.random.default_rng([position, self._seed])
         sample, rows, painted = _sample_voxels(
-            dataset.concatenated_features, dataset.labels, self.n_candidates, rng
+            dataset.concatenated_features, dataset.feature_labels, self.n_candidates, rng
         )
         if not np.isfinite(rows).all():
             raise ValueError("Features contain NaN or infinite values")
@@ -161,7 +165,7 @@ class SeededDataManager(DataManager):
         return sample[keep], rows[keep]
 
     def seed_indices(self, dataset: DataSet):
-        """Flat voxel indices of the seeds of one dataset (for display)."""
+        """Flat feature-grid indices of the seeds of one dataset (for display)."""
         return self.seeds(dataset)[0]
 
     def seed_rows(self, dataset: DataSet):

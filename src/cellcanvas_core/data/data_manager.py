@@ -26,6 +26,10 @@ class DataManager:
             and d is the number feature dimensions.
         labels : Array
             (n,) array of labels for each feature.
+
+        For a dataset whose features lie on a coarser grid
+        (``DataSet.feature_stride``), n counts painted feature cells: one row
+        per cell, labelled as `DataSet.feature_labels`.
         """
 
         features = []
@@ -34,7 +38,7 @@ class DataManager:
             raise ValueError("At least one dataset is required for training")
         for dataset in self.datasets:
             dataset_features = da.asarray(dataset.concatenated_features)
-            dataset_labels = da.asarray(dataset.labels)
+            dataset_labels = dataset.feature_labels
             # Flatten labels for boolean indexing
             flattened_labels = dataset_labels.flatten()
 
