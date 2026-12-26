@@ -208,3 +208,20 @@ def test_feature_arrays_recording_different_strides_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="same feature_stride"):
         DataSet.from_paths(str(tmp_path / "image.zarr"), [str(tmp_path / "a.zarr"), str(tmp_path / "b.zarr")],
                            str(tmp_path / "l.zarr"), str(tmp_path / "s.zarr"), make_missing_datasets=True)
+
+
+def test_batch_size_counts_feature_cells_not_voxels():
+    calls = []
+
+    class Recorder:
+        def predict(self, X):
+            calls.append(len(X))
+            return np.zeros(len(X), np.int64)
+
+    dataset = coarse_dataset(4, shape=(16, 16, 16))  # 64 cells, 4096 voxels
+    manager = SemanticSegmentationManager(DataManager([dataset]), Recorder())
+    manager.predict_to_segmentation(dataset, batch_size=64)
+    assert calls == [64]
+    calls.clear()
+    manager.predict_to_segmentation(dataset, batch_size=16)
+    assert sum(calls) == 64 and max(calls) <= 16
