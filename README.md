@@ -23,3 +23,32 @@ Requires Python 3.11+ and Zarr 3. New annotations use Zarr format 3.
   `attrs["cellcanvas"]["feature_stride"]`. Each feature array then has
   `ceil(image / stride)` cells per axis; training uses one row per painted
   cell (the painted label nearest its centre) and prediction writes a cell's class to every voxel it covers.
+
+## Projects
+
+A project is a folder of tomograms segmented with one set of classes. Paint a
+few slices, train, and predict every tomogram; one model learns from the paint
+of all of them.
+
+    pip install 'cellcanvas-core[features]'
+
+    cellcanvas create demo --class ribosome:particle:250 --class membrane:region
+    cellcanvas add demo TS_001.mrc TS_002.mrc     # copies them and computes features
+    # paint in napari: the "CellCanvas Project" widget of napari-cellcanvas
+    cellcanvas predict demo                       # trains on all paint, predicts all
+    cellcanvas export demo --out results          # MRC labels, CSV and STAR particles
+
+- **Particle** classes are compact, repeated objects. Give their diameter in
+  angstrom to get ranked particle positions. **Region** classes are membranes,
+  filaments and organelles.
+- Always paint some background: the model needs examples of it.
+- Tomograms are expected with dark density; use `--invert` otherwise.
+- Computing features needs an NVIDIA GPU with 16 GB and takes about half a
+  minute to a few minutes per tomogram. The two network files, `particle.pt`
+  and `region.pt`, are read from `~/.cache/cellcanvas/models`, or from the
+  folder in `CELLCANVAS_MODELS`.
+- Features take about 1 GB for a 180 x 630 x 630 tomogram.
+- A project holds no absolute paths: compute features on a cluster and copy the
+  folder to a workstation to paint.
+
+From Python, use `cellcanvas_core.project.Project`.

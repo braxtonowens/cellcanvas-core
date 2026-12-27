@@ -17,15 +17,27 @@ def zarr_dataset(path, stride=1, feature_axis=0, seed=0):
     rng = np.random.default_rng(seed)
     features = {}
     for name, width, chunks in (("a", 5, (2, 2, 4, 3)), ("b", 3, (3, 3, 4, 5))):
-        values = np.moveaxis(rng.normal(size=(width, *grid)).astype("f4"), 0, feature_axis)
+        values = np.moveaxis(
+            rng.normal(size=(width, *grid)).astype("f4"), 0, feature_axis
+        )
         order = list(chunks[1:])
         order.insert(feature_axis % 4, chunks[0])
-        array = zarr.create_array(str(path / name), shape=values.shape, chunks=tuple(order), dtype="f4")
+        array = zarr.create_array(
+            str(path / name), shape=values.shape, chunks=tuple(order), dtype="f4"
+        )
         array[:] = values
         features[name] = array
-    labels = zarr.create_array(str(path / "labels"), shape=SHAPE, chunks=(4, 4, 4), dtype="i4")
-    return DataSet(np.zeros((1, *SHAPE), "f4"), features, labels, np.zeros(SHAPE, "i4"),
-                   feature_axis=feature_axis, feature_stride=stride)
+    labels = zarr.create_array(
+        str(path / "labels"), shape=SHAPE, chunks=(4, 4, 4), dtype="i4"
+    )
+    return DataSet(
+        np.zeros((1, *SHAPE), "f4"),
+        features,
+        labels,
+        np.zeros(SHAPE, "i4"),
+        feature_axis=feature_axis,
+        feature_stride=stride,
+    )
 
 
 def expected(*datasets):
@@ -152,7 +164,9 @@ def test_arrays_in_memory_are_not_kept(reads):
     features = np.zeros((2, *SHAPE), "f4")
     labels = np.zeros(SHAPE, "i4")
     labels[0, 0, :3] = 1
-    dataset = DataSet(np.zeros((1, *SHAPE), "f4"), {"f": features}, labels, labels.copy())
+    dataset = DataSet(
+        np.zeros((1, *SHAPE), "f4"), {"f": features}, labels, labels.copy()
+    )
     manager = DataManager([dataset])
     check(manager)
     features += 1

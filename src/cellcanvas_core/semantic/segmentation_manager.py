@@ -142,7 +142,7 @@ class SemanticSegmentationManager:
         rows = feature_image.transpose(1, 2, 3, 0).reshape(-1, c)
         return rows, feature_image.shape[1:]
 
-    def predict_to_segmentation(self, dataset: DataSet, batch_size=65536):
+    def predict_to_segmentation(self, dataset: DataSet, batch_size=65536, probabilities=None):
         """Write positive class labels to the dataset in spatial blocks.
 
         Model calls contain at most batch_size feature rows. A row is one
@@ -158,6 +158,11 @@ class SemanticSegmentationManager:
         Model classes start at zero and are shifted by one for storage.
         Existing painting labels are left intact. A failure can leave already
         written blocks in place.
+
+        ``probabilities``, a writable (n_classes, z, y, x) array on the feature
+        grid (``dataset.feature_shape``), also receives the class
+        probabilities of the same pass, in ``model.classes_`` order; the
+        stored class is then the most probable one.
         """
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
@@ -170,6 +175,13 @@ class SemanticSegmentationManager:
         expected = tuple(-(-n // s) for n, s in zip(target.shape, stride, strict=True))
         if features.shape[1:] != expected:
             raise ValueError("Feature spatial axes must match segmentation storage")
+        if probabilities is not None:
+            if not hasattr(self.model, "predict_proba"):
+                raise TypeError("The model has no predict_proba")
+            if probabilities.shape != (len(self.model.classes_), *expected):
+                raise ValueError(
+                    "probabilities must have one volume per model class on the feature grid"
+                )
         blocks = self._read_blocks(features, batch_size)
         outer = next(blocks, None)
         if outer is None:
@@ -185,7 +197,18 @@ class SemanticSegmentationManager:
                 for inner in self._tiles(block.shape[1:], batch_size):
                     part = block[(slice(None), *inner)]
                     rows = np.moveaxis(part, 0, -1).reshape(-1, part.shape[0])
-                    classes = np.asarray(self.model.predict(rows))
+                    if probabilities is None:
+                        classes = np.asarray(self.model.predict(rows))
+                    else:
+                        p = np.asarray(self.model.predict_proba(rows))
+                        classes = np.asarray(self.model.classes_)[p.argmax(axis=1)]
+                        cells = tuple(
+                            slice(o.start + n.start, o.start + n.stop)
+                            for o, n in zip(outer, inner, strict=True)
+                        )
+                        probabilities[(slice(None), *cells)] = p.T.reshape(
+                            (-1, *part.shape[1:])
+                        )
                     if classes.shape != (len(rows),):
                         raise ValueError(
                             "Model must return one class per feature row"

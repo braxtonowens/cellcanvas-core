@@ -1,4 +1,3 @@
-from typing import List, Optional, Tuple
 
 import dask
 import dask.array as da
@@ -30,10 +29,16 @@ def _painted_cells(labels):
     """Sorted flat indices of the positive labels, and their values."""
     starts = _starts(labels.chunks)
     blocks = labels.to_delayed()
-    found = dask.compute(*(
-        _positive(blocks[b], [int(s[i]) for s, i in zip(starts, b, strict=True)], labels.shape)
-        for b in np.ndindex(blocks.shape)
-    ))
+    found = dask.compute(
+        *(
+            _positive(
+                blocks[b],
+                [int(s[i]) for s, i in zip(starts, b, strict=True)],
+                labels.shape,
+            )
+            for b in np.ndindex(blocks.shape)
+        )
+    )
     indices = np.concatenate([f[0] for f in found])
     order = np.argsort(indices)
     return indices[order], np.concatenate([f[1] for f in found])[order]
@@ -49,8 +54,10 @@ def _read_rows(features, indices):
         return rows
     starts = _starts(features.chunks)
     position = np.unravel_index(indices, features.shape[1:])
-    block = [np.searchsorted(s, p, side="right") - 1
-             for s, p in zip(starts[1:], position, strict=True)]
+    block = [
+        np.searchsorted(s, p, side="right") - 1
+        for s, p in zip(starts[1:], position, strict=True)
+    ]
     flat = np.ravel_multi_index(block, features.numblocks[1:])
     order = np.argsort(flat, kind="stable")
     groups = np.split(order, np.flatnonzero(np.diff(flat[order])) + 1)
@@ -58,7 +65,9 @@ def _read_rows(features, indices):
     where, parts = [], []
     for group in groups:
         b = tuple(int(axis[group[0]]) for axis in block)
-        local = [p[group] - s[i] for p, s, i in zip(position, starts[1:], b, strict=True)]
+        local = [
+            p[group] - s[i] for p, s, i in zip(position, starts[1:], b, strict=True)
+        ]
         for c, start in enumerate(starts[0]):
             where.append((group, slice(start, start + features.chunks[0][c])))
             parts.append(_take(blocks[(c, *b)], *local))
@@ -87,7 +96,9 @@ class DataManager:
         none.
     """
 
-    def __init__(self, datasets: Optional[List[DataSet]] = None, *, cache_bytes: int = 2 * 2**30):
+    def __init__(
+        self, datasets: list[DataSet] | None = None, *, cache_bytes: int = 2 * 2**30
+    ):
         if datasets is None:
             datasets = []
         elif isinstance(datasets, DataSet):
@@ -108,8 +119,11 @@ class DataManager:
             return _read_rows(da.asarray(dataset.concatenated_features), indices), None
         axis = dataset.feature_axis
         for kept, kept_axis, old, old_rows in self._cache:
-            if kept_axis == axis and len(kept) == len(arrays) \
-                    and all(a is b for a, b in zip(kept, arrays, strict=True)):
+            if (
+                kept_axis == axis
+                and len(kept) == len(arrays)
+                and all(a is b for a, b in zip(kept, arrays, strict=True))
+            ):
                 break
         else:
             rows = _read_rows(dataset.concatenated_features, indices)
@@ -124,7 +138,7 @@ class DataManager:
         return rows, (arrays, axis, indices, rows)
 
     # Normal version
-    def get_training_data(self) -> Tuple[da.Array, da.Array]:
+    def get_training_data(self) -> tuple[da.Array, da.Array]:
         """Get the pixel-wise semantic segmentation training data for datasets.
 
         Returns
@@ -140,7 +154,6 @@ class DataManager:
         (``DataSet.feature_stride``), n counts painted feature cells: one row
         per cell, labelled as `DataSet.feature_labels`.
         """
-
         features = []
         labels = []
         cache = []

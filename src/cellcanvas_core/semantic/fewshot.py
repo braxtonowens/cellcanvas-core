@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import warnings
+from functools import lru_cache
 
 import numpy as np
 from scipy.special import erf
@@ -111,6 +113,31 @@ class _Torch:
         return a.topk(k, dim=1).indices
 
 
+@lru_cache(maxsize=1)
+def gpu_works():
+    """Whether PyTorch has a GPU that starts; warns once about one that does not.
+
+    PyTorch can report a GPU that fails on first use, for example after a
+    driver update without a reboot.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    try:
+        torch.zeros(1, device="cuda")
+    except Exception as error:
+        reason = str(error).strip().splitlines()[0]
+        warnings.warn(
+            f"Using the CPU, which is much slower: the GPU does not start ({reason}). "
+            "After a driver update, restart the computer.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    return True
+
+
 def _backend(device):
     """The array backend for a ``device`` setting."""
     if device == "numpy":
@@ -124,7 +151,7 @@ def _backend(device):
             f"device={device!r} needs PyTorch: pip install cellcanvas-core[gpu]"
         ) from None
     if device == "auto":
-        return _Torch("cuda") if torch.cuda.is_available() else _NumPy()
+        return _Torch("cuda") if gpu_works() else _NumPy()
     return _Torch(device)
 
 
@@ -247,7 +274,8 @@ class FewShotClassifier(ClassifierMixin, BaseEstimator):
         if y.dtype.kind not in "iu":
             raise ValueError("Labels must be integers")
         if self.unlabelled is not None and X.ndim == 2 and len(X) == len(y):
-            X, y = X[y != self.unlabelled], y[y != self.unlabelled]
+            if (y == self.unlabelled).any():  # else keep the rows without a copy
+                X, y = X[y != self.unlabelled], y[y != self.unlabelled]
             if len(y) == 0:
                 raise ValueError("No labelled rows to fit; paint at least one class")
         X, y = check_X_y(X, y, dtype=np.float32)

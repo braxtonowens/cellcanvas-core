@@ -8,6 +8,7 @@ from sklearn.exceptions import NotFittedError
 
 from cellcanvas_core.data.data_manager import DataManager
 from cellcanvas_core.data.data_set import DataSet
+from cellcanvas_core.semantic import fewshot
 from cellcanvas_core.semantic.fewshot import FewShotClassifier
 from cellcanvas_core.semantic.segmentation_manager import SemanticSegmentationManager
 
@@ -314,3 +315,19 @@ def test_feature_dtypes_predict_alike(dtype):
         expected,
         atol=2e-3 if dtype == "<f2" else 1e-3,
     )
+
+
+def test_auto_falls_back_when_the_gpu_does_not_start(monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("Can't initialize NVML\nmore")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "zeros", broken)
+    fewshot.gpu_works.cache_clear()
+    try:
+        with pytest.warns(RuntimeWarning, match=r"Can't initialize NVML\)"):
+            assert fewshot._backend("auto").name == "numpy"
+    finally:
+        fewshot.gpu_works.cache_clear()
