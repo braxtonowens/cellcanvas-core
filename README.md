@@ -44,7 +44,8 @@ of all of them.
 - Always paint some background: the model needs examples of it.
 - Tomograms are expected with dark density; use `--invert` otherwise.
 - Computing features needs an NVIDIA GPU with 16 GB and takes about half a
-  minute to a few minutes per tomogram. The two network files, `particle.pt`
+  minute for 180 x 630 x 630 voxels, ten minutes for 1000 x 928 x 960 (on an
+  A100). The two network files, `particle.pt`
   and `region.pt`, are read from `~/.cache/cellcanvas/models`, or from the
   folder in `CELLCANVAS_MODELS`.
 - Features take about 1 GB for a 180 x 630 x 630 tomogram.
