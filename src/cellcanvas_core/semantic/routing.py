@@ -242,7 +242,8 @@ class RoutedClassifier(ClassifierMixin, BaseEstimator):
         if y.dtype.kind not in "iu":
             raise ValueError("Labels must be integers")
         background, members = self._check_routes(X.shape[1])
-        X, y = X[y != -1], y[y != -1]
+        if (y == -1).any():  # else keep the rows without copying them
+            X, y = X[y != -1], y[y != -1]
         if len(y) == 0:
             raise ValueError("No labelled rows to fit; paint at least one class")
         if y.min() < 0:

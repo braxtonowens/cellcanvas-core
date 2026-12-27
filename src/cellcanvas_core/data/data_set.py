@@ -56,6 +56,8 @@ def _cell_labels(block, stride):
     centre are taken in (z, y, x) order. The block must hold whole cells.
     """
     cells = tuple(n // s for n, s in zip(block.shape, stride, strict=True))
+    if not (block > 0).any():  # most of a painting is empty
+        return np.zeros(cells, block.dtype)
     shape = tuple(v for pair in zip(cells, stride, strict=True) for v in pair)
     # (cells, voxels of the cell), nearest to the centre first
     x = block.reshape(shape).transpose(0, 2, 4, 1, 3, 5).reshape(*cells, -1)
