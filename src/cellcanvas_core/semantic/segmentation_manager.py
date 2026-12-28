@@ -142,7 +142,9 @@ class SemanticSegmentationManager:
         rows = feature_image.transpose(1, 2, 3, 0).reshape(-1, c)
         return rows, feature_image.shape[1:]
 
-    def predict_to_segmentation(self, dataset: DataSet, batch_size=65536, probabilities=None):
+    def predict_to_segmentation(
+        self, dataset: DataSet, batch_size=65536, probabilities=None, progress=None, first=None
+    ):
         """Write positive class labels to the dataset in spatial blocks.
 
         Model calls contain at most batch_size feature rows. A row is one
@@ -163,6 +165,10 @@ class SemanticSegmentationManager:
         grid (``dataset.feature_shape``), also receives the class
         probabilities of the same pass, in ``model.classes_`` order; the
         stored class is then the most probable one.
+
+        ``progress(fraction)`` is called after every written block; an
+        exception it raises stops the prediction. ``first``, a slice number,
+        writes the blocks nearest to that slice first, for someone watching it.
         """
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
@@ -183,6 +189,12 @@ class SemanticSegmentationManager:
                     "probabilities must have one volume per model class on the feature grid"
                 )
         blocks = self._read_blocks(features, batch_size)
+        if first is not None:
+            cell = first // stride[0]
+            blocks = iter(sorted(
+                blocks, key=lambda b: max(b[0].start - cell, cell - b[0].stop + 1, 0)
+            ))
+        cells, written = int(np.prod(expected)), 0
         outer = next(blocks, None)
         if outer is None:
             return
@@ -202,11 +214,11 @@ class SemanticSegmentationManager:
                     else:
                         p = np.asarray(self.model.predict_proba(rows))
                         classes = np.asarray(self.model.classes_)[p.argmax(axis=1)]
-                        cells = tuple(
+                        inside = tuple(
                             slice(o.start + n.start, o.start + n.stop)
                             for o, n in zip(outer, inner, strict=True)
                         )
-                        probabilities[(slice(None), *cells)] = p.T.reshape(
+                        probabilities[(slice(None), *inside)] = p.T.reshape(
                             (-1, *part.shape[1:])
                         )
                     if classes.shape != (len(rows),):
@@ -231,6 +243,9 @@ class SemanticSegmentationManager:
                         if s > 1:  # each cell's class goes to all of its voxels
                             stored = np.repeat(stored, s, axis=axis)
                     target[region] = stored[tuple(slice(0, r.stop - r.start) for r in region)]
+                written += int(np.prod(block.shape[1:]))
+                if progress is not None:
+                    progress(written / cells)
                 outer = following
 
     @classmethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import warnings
 
 import numpy as np
 import zarr
@@ -50,6 +51,32 @@ def missing_kinds(path, kinds=KINDS):
     return [k for k in kinds if k not in group or "cellcanvas" not in group[k].attrs]
 
 
+def readiness(models=None):
+    """What features would be computed with here: (gpu, problem).
+
+    ``gpu`` is the name of the GPU, or None when the CPU would be used.
+    ``problem`` says why features cannot be computed, or why the GPU is not
+    used although there is one; None when all is well.
+    """
+    try:
+        import torch
+
+        from cellcanvas_core.features import students
+        from cellcanvas_core.semantic.fewshot import gpu_works
+    except ImportError:
+        return None, "PyTorch is missing: pip install cellcanvas-core[features]"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gpu = torch.cuda.get_device_name() if gpu_works() else None
+    try:
+        for kind in _MODELS:
+            students.model_path(kind, models)
+    except FileNotFoundError as error:
+        return gpu, str(error)
+    caught = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    return gpu, str(caught[-1].message) if caught and gpu is None else None
+
+
 def extract_features(
     volume, voxel_size, path, kinds=KINDS, models=None, device=None, progress=None
 ):
@@ -80,7 +107,8 @@ def extract_features(
         PyTorch device; the GPU when there is one. The networks are far too
         slow on a CPU for a full tomogram.
     progress : callable, optional
-        Called as ``progress(kind, fraction)``.
+        Called as ``progress(kind, fraction)``; an exception it raises stops
+        the computation. Kinds already finished are kept.
 
     Returns
     -------
@@ -116,6 +144,8 @@ def extract_features(
     for kind in kinds:
         start = time.perf_counter()
         report = (lambda f, kind=kind: progress(kind, f)) if progress else None
+        if report:
+            report(0.0)
         if kind in files:
             if normalized is None:
                 normalized = students.normalize(volume)

@@ -10,6 +10,7 @@ Layout::
         painting.zarr            painted labels
         prediction.zarr          predicted labels
         picks.csv                predicted particles
+    removed/                     tomograms taken out of the project
 
 One model is trained on the paint of every tomogram and can predict them all.
 The folder holds no absolute paths, so it can be moved or copied.
@@ -21,7 +22,9 @@ import csv
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+import shutil
+import time
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +75,8 @@ class ProjectClass:
         Particle diameter in angstrom; particles are picked when it is set.
     color : str
         Display color, ``#rrggbb``.
+    min_score : float or None
+        Lowest score of the particles shown and exported; None for `MIN_SCORE`.
     """
 
     label: int
@@ -79,6 +84,12 @@ class ProjectClass:
     kind: str
     diameter: float | None = None
     color: str = COLORS[0]
+    min_score: float | None = None
+
+    @property
+    def cutoff(self):
+        """The lowest score that counts for this class."""
+        return MIN_SCORE if self.min_score is None else self.min_score
 
 
 def _write_json(path, value):
@@ -134,6 +145,48 @@ def read_tomogram(path):
     return values, voxel_size
 
 
+def read_coordinates(path, name=None):
+    """The (n, 3) z, y, x voxel coordinates in a particle file.
+
+    Reads RELION STAR files (``rlnCoordinateX/Y/Z``, voxels counted from one)
+    and CSV files with z, y and x columns (voxels counted from zero, as in
+    ``picks.csv``). Rows of other tomograms are skipped when the file names
+    tomograms (``rlnTomoName``) and ``name`` is one of them.
+    """
+    path = Path(path).expanduser()
+    if path.suffix.lower() == ".star":
+        columns, rows = {}, []
+        for line in path.read_text().splitlines():
+            words = line.split()
+            if not words or words[0].startswith("#"):
+                continue
+            if words[0].startswith("data_") or words[0] == "loop_":
+                if "_rlnCoordinateX" in columns and rows:
+                    break
+                columns, rows = {}, []
+            elif words[0].startswith("_"):
+                columns[words[0]] = len(columns)
+            elif len(words) >= len(columns):
+                rows.append(words)
+        axes, first = [f"_rlnCoordinate{a}" for a in "ZYX"], 1
+        tomogram = "_rlnTomoName"
+    else:
+        with path.open(newline="") as file:
+            header, *rows = list(csv.reader(file)) or [[]]
+        columns = {c.strip().lower(): i for i, c in enumerate(header)}
+        axes, first, tomogram = ["z", "y", "x"], 0, "tomogram"
+    missing = [a.lstrip("_") for a in axes if a not in columns]
+    if missing:
+        raise ValueError(f"{path.name} has no {', '.join(missing)} column")
+    if tomogram in columns:
+        own = [r for r in rows if r[columns[tomogram]] == name]
+        rows = own or rows
+    points = [[float(r[columns[a]]) - first for a in axes] for r in rows if r]
+    if not points:
+        raise ValueError(f"{path.name} holds no particles")
+    return np.array(points)
+
+
 def _ngff_voxel_size(multiscale, level):
     """The x voxel size of a resolution level in angstrom, or None."""
     unit = multiscale["axes"][-1].get("unit") if multiscale.get("axes") else None
@@ -157,6 +210,7 @@ class Project:
     def __init__(self, path):
         self.path = Path(path).expanduser().resolve()
         self._datasets = {}
+        self._counts = {}
         self.reload()
 
     @classmethod
@@ -186,31 +240,103 @@ class Project:
 
     # ------------------------------------------------------------- classes
     def add_class(self, name, kind, diameter=None):
-        """Add a class and return it; labels are never reused."""
+        """Add a class and return it."""
         self.reload()
-        name = name.strip()
+        label = max(c.label for c in self.classes) + 1
+        used = {c.color for c in self.classes}
+        free = [c for c in COLORS[1:] if c not in used]
+        color = free[0] if free else COLORS[1 + (label - 2) % (len(COLORS) - 1)]
+        added = self._checked(ProjectClass(label, name, kind, diameter, color))
+        self._save_classes((*self.classes, added))
+        return added
+
+    def get_class(self, key):
+        """The class with a label (int) or a name."""
+        for c in self.classes:
+            if key == c.label or (
+                isinstance(key, str) and key.lower() == c.name.lower()
+            ):
+                return c
+        raise KeyError(
+            f"No class {key!r}; the project has {[c.name for c in self.classes]}"
+        )
+
+    def edit_class(self, key, **changes):
+        """Change the name, kind, diameter, color or min_score of a class.
+
+        A new kind or diameter counts from the next training and prediction.
+        Returns the changed class.
+        """
+        self.reload()
+        old = self.get_class(key)
+        if "label" in changes:
+            raise ValueError("The label of a class cannot change")
+        if old.label == BACKGROUND and set(changes) - {"color"}:
+            raise ValueError("Only the color of the background can change")
+        new = replace(old, **changes)
+        if old.label != BACKGROUND:
+            new = self._checked(new)
+        elif not re.fullmatch("#[0-9a-fA-F]{6}", new.color):
+            raise ValueError(f"{new.color!r} is not a #rrggbb color")
+        self._save_classes(new if c.label == old.label else c for c in self.classes)
+        return new
+
+    def remove_class(self, key):
+        """Delete a class with its paint and particles in every tomogram."""
+        self.reload()
+        old = self.get_class(key)
+        if old.label == BACKGROUND:
+            raise ValueError("The background cannot be removed")
+        # the arrays first: a crash leaves a class without paint, not paint
+        # without a class, and a later class can have the label again
+        for name in self.tomograms:
+            folder = self.folder(name)
+            for file, value in (("painting", 0), ("prediction", BACKGROUND)):
+                path = folder / f"{file}.zarr"
+                array = zarr.open_array(str(path), mode="r+")
+                for _, index in list(self._stored_chunks(path)):
+                    values = array.blocks[index]
+                    if (values == old.label).any():
+                        array.blocks[index] = np.where(
+                            values == old.label, value, values
+                        )
+            if self.predicted(name):
+                self.write_picks(
+                    name, [p for p in self.picks(name) if p["label"] != old.label]
+                )
+        self._save_classes(c for c in self.classes if c.label != old.label)
+        return old
+
+    def _checked(self, new):
+        name = new.name.strip()
         if not name:
             raise ValueError("A class needs a name")
-        if name.lower() in (c.name.lower() for c in self.classes):
+        if name.lower() in (
+            c.name.lower() for c in self.classes if c.label != new.label
+        ):
             raise ValueError(f"The project already has a class {name!r}")
-        if kind not in ROUTES:
-            raise ValueError(f"Unknown kind {kind!r}; choose from {sorted(ROUTES)}")
+        if new.kind not in ROUTES:
+            raise ValueError(f"Unknown kind {new.kind!r}; choose from {sorted(ROUTES)}")
+        if not re.fullmatch("#[0-9a-fA-F]{6}", new.color):
+            raise ValueError(f"{new.color!r} is not a #rrggbb color")
+        if new.min_score is not None and not 0 <= new.min_score <= 1:
+            raise ValueError("The lowest score must be between 0 and 1")
+        diameter = new.diameter
         if diameter is not None:
-            if kind != "particle":
+            if new.kind != "particle":
                 raise ValueError("Only particles have a diameter")
             if not diameter > 0:
                 raise ValueError("The diameter must be positive (angstrom)")
             diameter = float(diameter)
-        label = max(c.label for c in self.classes) + 1
-        color = COLORS[1 + (label - 2) % (len(COLORS) - 1)]
-        added = ProjectClass(label, name, kind, diameter, color)
-        classes = (*self.classes, added)
+        return replace(new, name=name, diameter=diameter)
+
+    def _save_classes(self, classes):
+        classes = tuple(classes)
         _write_json(
             self.path / "project.json",
             {"version": 1, "classes": [asdict(c) for c in classes]},
         )
         self.classes = classes
-        return added
 
     # ----------------------------------------------------------- tomograms
     @property
@@ -231,7 +357,9 @@ class Project:
         """The contents of ``tomogram.json``: voxel_size, shape and source."""
         return json.loads((self.folder(name) / "tomogram.json").read_text())
 
-    def add_tomogram(self, source, name=None, voxel_size=None, invert=False):
+    def add_tomogram(
+        self, source, name=None, voxel_size=None, invert=False, progress=None
+    ):
         """Copy a tomogram into the project and return its name.
 
         Parameters
@@ -245,6 +373,9 @@ class Project:
         invert : bool
             Set when density is bright in the file: the features expect dark
             density.
+        progress : callable, optional
+            Called as ``progress(fraction)``; an exception it raises stops
+            the import and leaves no tomogram.
         """
         source = Path(source).expanduser()
         name = source.stem if name is None else name
@@ -276,6 +407,8 @@ class Project:
         for start in range(0, values.shape[0], _CHUNKS[0]):
             part = np.asarray(values[start : start + _CHUNKS[0]]).astype(dtype)
             array[0, start : start + _CHUNKS[0]] = -part if invert else part
+            if progress is not None:
+                progress(min(1.0, (start + _CHUNKS[0]) / values.shape[0]))
         space = [{"name": a, "type": "space", "unit": "angstrom"} for a in "zyx"]
         scale = [1.0, *[float(voxel_size)] * 3]
         group.attrs["ome"] = {
@@ -315,6 +448,92 @@ class Project:
         )
         return name
 
+    def remove_tomogram(self, name):
+        """Take a tomogram out of the project; returns where it was moved.
+
+        Its files, paint included, are kept in the ``removed`` folder.
+        """
+        folder = self.folder(name)
+        target = self.path / "removed" / name
+        if target.exists():
+            target = target.with_name(f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
+        target.parent.mkdir(exist_ok=True)
+        shutil.move(folder, target)
+        self._datasets.pop(name, None)
+        return target
+
+    # --------------------------------------------------------------- paint
+    @staticmethod
+    def _stored_chunks(path):
+        """(file, index) of the chunks of a label array that are on disk."""
+        for file in (path / "c").glob("*/*/*"):
+            if file.name.isdigit():  # not one being written
+                yield file, tuple(int(i) for i in file.relative_to(path / "c").parts)
+
+    def painted(self, name):
+        """Painted voxels per label of a tomogram; unpainted labels are left out.
+
+        Only chunks written since the last call are read.
+        """
+        path = self.folder(name) / "painting.zarr"
+        array = zarr.open_array(str(path), mode="r")
+        old, new, total = self._counts.get(name, {}), {}, {}
+        for file, index in self._stored_chunks(path):
+            stat = file.stat()
+            state = (stat.st_mtime_ns, stat.st_size)
+            entry = old.get(file)
+            if entry is None or entry[0] != state:
+                values = array.blocks[index]
+                labels, counts = np.unique(values[values > 0], return_counts=True)
+                entry = (
+                    state,
+                    dict(zip(labels.tolist(), counts.tolist(), strict=True)),
+                )
+            new[file] = entry
+            for label, count in entry[1].items():
+                total[label] = total.get(label, 0) + count
+        self._counts[name] = new
+        return total
+
+    def paint_balls(self, name, label, points, diameter=None):
+        """Paint a ball at each (z, y, x) voxel position; keeps existing paint.
+
+        ``diameter`` in angstrom defaults to that of the class. Returns the
+        number of balls inside the tomogram.
+        """
+        c = self.get_class(label)
+        diameter = diameter or c.diameter
+        if not diameter:
+            raise ValueError(f"Set a diameter for {c.name} first")
+        radius = max(diameter / 2 / self.info(name)["voxel_size"], 0.5)
+        array = zarr.open_array(str(self.folder(name) / "painting.zarr"), mode="r+")
+        painted = 0
+        for point in np.asarray(points, float).reshape(-1, 3):
+            if (point < -0.5).any() or (point > np.array(array.shape) - 0.5).any():
+                continue
+            low = np.maximum(np.floor(point - radius), 0).astype(int)
+            high = np.minimum(np.ceil(point + radius) + 1, array.shape).astype(int)
+            region = tuple(map(slice, low.tolist(), high.tolist()))
+            grid = np.ogrid[region]
+            ball = (
+                sum((g - p) ** 2 for g, p in zip(grid, point, strict=True)) <= radius**2
+            )
+            values = array[region]
+            array[region] = np.where(ball & (values == 0), c.label, values)
+            painted += 1
+        return painted
+
+    def outdated(self, name):
+        """Whether paint of the project is newer than a tomogram's prediction."""
+        if not self.predicted(name):
+            return False
+        since = (self.folder(name) / "picks.csv").stat().st_mtime_ns
+        return any(
+            file.stat().st_mtime_ns > since
+            for file in self.path.glob("tomograms/*/painting.zarr/c/*/*/*")
+        )
+
+    # ------------------------------------------------------------ features
     def missing_features(self, name):
         """The feature kinds not computed yet for a tomogram."""
         return missing_kinds(self.folder(name) / "features.zarr")
@@ -347,7 +566,8 @@ class Project:
             missing = self.missing_features(name)
             if missing:
                 raise ValueError(
-                    f"Compute the features of {name} first (missing: {', '.join(missing)})"
+                    f"Compute the features of {name} first "
+                    f"(missing: {', '.join(missing)})"
                 )
             self._datasets[name] = DataSet.from_paths(
                 str(folder / "image.zarr"),
@@ -413,29 +633,51 @@ class Project:
         """Predicted particles, best first within each class.
 
         Dicts of class, label, z, y, x (voxels) and score (0 to 1). The file
-        holds candidates down to a low score; ``min_score`` drops the weak ones.
+        holds candidates down to a low score; ``min_score`` drops the weak
+        ones, with None at the lowest score set for each class.
         """
         path = self.folder(name) / "picks.csv"
         if not path.exists():
             return []
+        classes = {c.label: c for c in self.classes}
+        picks = []
         with path.open(newline="") as file:
-            return [
-                {
-                    "class": row["class"],
-                    "label": int(row["label"]),
-                    **{k: float(row[k]) for k in ("z", "y", "x", "score")},
-                }
-                for row in csv.DictReader(file)
-                if float(row["score"]) >= min_score
-            ]
+            for row in csv.DictReader(file):
+                c, score = classes.get(int(row["label"])), float(row["score"])
+                if c is None or score < (c.cutoff if min_score is None else min_score):
+                    continue
+                place = {k: float(row[k]) for k in ("z", "y", "x")}
+                # the name of now: the class may have been renamed since
+                picks.append(
+                    {"class": c.name, "label": c.label, **place, "score": score}
+                )
+        return picks
 
-    def export(self, name, folder, min_score=MIN_SCORE):
+    def write_picks(self, name, picks):
+        """Replace the particles of a tomogram, in the form `picks` returns."""
+        path = self.folder(name) / "picks.csv"
+        # an edit does not make the prediction newer (see `outdated`)
+        times = path.stat() if path.exists() else None
+        temporary = path.with_name(f".{path.name}.{os.getpid()}")
+        with temporary.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["class", "label", "z", "y", "x", "score"])
+            for p in picks:
+                place = (f"{p[k]:.2f}" for k in ("z", "y", "x"))
+                writer.writerow([p["class"], p["label"], *place, f"{p['score']:.4f}"])
+        if times is not None:
+            os.utime(temporary, ns=(times.st_atime_ns, times.st_mtime_ns))
+        os.replace(temporary, path)
+
+    def export(self, name, folder, min_score=None, masks=False):
         """Write the prediction and the picks for other programs.
 
         ``NAME_segmentation.mrc`` holds the class labels at the tomogram's
         voxel size, ``NAME_picks.csv`` every candidate particle, and
-        ``NAME_CLASS.star`` those of one class scoring at least ``min_score``,
-        for RELION (coordinates in voxels, from one). Returns the written
+        ``NAME_CLASS.star`` those of one class scoring at least ``min_score``
+        (default: the lowest score set for the class), for RELION (coordinates
+        in voxels, from one). With ``masks``, ``NAME_CLASS_mask.mrc`` is one
+        where the class was predicted and zero elsewhere. Returns the written
         paths.
         """
         source, info = self.folder(name), self.info(name)
@@ -450,18 +692,29 @@ class Project:
         folder = Path(folder).expanduser()
         folder.mkdir(parents=True, exist_ok=True)
         prediction = zarr.open_array(str(source / "prediction.zarr"), mode="r")
-        written = [folder / f"{name}_segmentation.mrc"]
-        wide = max(c.label for c in self.classes) > 127
+        written = []
+
+        def write_volume(file_name, mode, convert):
+            written.append(folder / file_name)
+            shape = tuple(prediction.shape)
+            with mrcfile.new_mmap(written[-1], shape, mode, overwrite=True) as file:
+                for start in range(0, shape[0], _CHUNKS[0]):
+                    part = slice(start, start + _CHUNKS[0])
+                    file.data[part] = convert(prediction[part])
+                file.voxel_size = info["voxel_size"]
+                file.update_header_stats()
+
+        def safe(c):
+            return re.sub(r"[^A-Za-z0-9_.+-]+", "_", c.name)
+
         # mode 6 (uint16) is not read everywhere: use int8 whenever it is enough
-        with mrcfile.new_mmap(
-            written[0], tuple(prediction.shape), 1 if wide else 0, overwrite=True
-        ) as file:
-            for start in range(0, prediction.shape[0], _CHUNKS[0]):
-                file.data[start : start + _CHUNKS[0]] = prediction[
-                    start : start + _CHUNKS[0]
-                ]
-            file.voxel_size = info["voxel_size"]
-            file.update_header_stats()
+        wide = max(c.label for c in self.classes) > 127
+        write_volume(f"{name}_segmentation.mrc", 1 if wide else 0, lambda v: v)
+        for c in self.classes if masks else ():
+            if c.label != BACKGROUND:
+                write_volume(
+                    f"{name}_{safe(c)}_mask.mrc", 0, lambda v, k=c.label: v == k
+                )
         written.append(folder / f"{name}_picks.csv")
         written[-1].write_bytes((source / "picks.csv").read_bytes())
         picks = self.picks(name, min_score)
@@ -480,8 +733,7 @@ class Project:
                 for p in picks
                 if p["label"] == c.label
             ]
-            safe = re.sub(r"[^A-Za-z0-9_.+-]+", "_", c.name)
-            written.append(folder / f"{name}_{safe}.star")
+            written.append(folder / f"{name}_{safe(c)}.star")
             written[-1].write_text("\n".join([*header, *rows]) + "\n")
         return written
 
@@ -499,10 +751,12 @@ class ProjectManager:
         self.data = DataManager()
         self.trained = False
         self._segmentation = None
+        self._fitted_at = None  # ns
 
     def fit(self):
         """Train on every painted cell of every tomogram with features."""
         self.trained = False
+        self._fitted_at = time.time_ns()
         self.project.reload()
         self.data.datasets = [self.project.dataset(n) for n in self.project._ready()]
         features, labels = self.data.get_training_data()
@@ -524,8 +778,14 @@ class ProjectManager:
         self._segmentation = SemanticSegmentationManager(self.data, model)
         self.trained = True
 
-    def predict_to_segmentation(self, dataset, batch_size=65536):
-        """Predict one tomogram: its segmentation, and picks of its particles."""
+    def predict_to_segmentation(
+        self, dataset, batch_size=65536, progress=None, first=None
+    ):
+        """Predict one tomogram: its segmentation, and picks of its particles.
+
+        ``progress`` and ``first`` are those of `SemanticSegmentationManager`.
+        A stopped prediction leaves the tomogram without picks.
+        """
         if not self.trained:
             raise ValueError("Train the model first")
         for name in self.project.tomograms:
@@ -538,36 +798,35 @@ class ProjectManager:
         path = self.project.folder(name) / "picks.csv"
         path.unlink(missing_ok=True)  # picks of an earlier prediction
         self._segmentation.predict_to_segmentation(
-            dataset, batch_size=batch_size, probabilities=probabilities
-        )
-        self._write_picks(path, name, labels, probabilities)
+            dataset, batch_size=batch_size, probabilities=probabilities,
+            progress=progress, first=first,
+        )  # fmt: skip
+        self._write_picks(name, labels, probabilities)
+        # dated when the paint was read: later paint makes it outdated
+        os.utime(path, ns=(self._fitted_at, self._fitted_at))
 
-    def _write_picks(self, path, name, labels, probabilities):
-        voxel_size = self.project.info(name)["voxel_size"]
-        shape = np.array(self.project.info(name)["shape"])
-        temporary = path.with_name(f".{path.name}.{os.getpid()}")
-        with temporary.open("w", newline="") as file:
-            writer = csv.writer(file)
-            writer.writerow(["class", "label", "z", "y", "x", "score"])
-            for c in self.project.classes:
-                if c.diameter is None or c.label not in labels:
-                    continue
-                points, scores = pick_cells(
-                    probabilities[labels.index(c.label)], c.diameter / 2 / voxel_size
+    def _write_picks(self, name, labels, probabilities):
+        info, picks = self.project.info(name), []
+        for c in self.project.classes:
+            if c.diameter is None or c.label not in labels:
+                continue
+            points, scores = pick_cells(
+                probabilities[labels.index(c.label)],
+                c.diameter / 2 / info["voxel_size"],
+            )
+            points = np.clip(points, 0, np.array(info["shape"]) - 1)
+            for (z, y, x), score in zip(points.tolist(), scores.tolist(), strict=True):
+                picks.append(
+                    {
+                        "class": c.name,
+                        "label": c.label,
+                        "z": z,
+                        "y": y,
+                        "x": x,
+                        "score": score,
+                    }
                 )
-                points = np.clip(points, 0, shape - 1)
-                for (z, y, x), score in zip(points, scores, strict=True):
-                    writer.writerow(
-                        [
-                            c.name,
-                            c.label,
-                            f"{z:.2f}",
-                            f"{y:.2f}",
-                            f"{x:.2f}",
-                            f"{score:.4f}",
-                        ]
-                    )
-        os.replace(temporary, path)
+        self.project.write_picks(name, picks)
 
 
 def pick_cells(probability, radius, stride=STRIDE, threshold=PICK_THRESHOLD):

@@ -9,7 +9,13 @@ import zarr
 
 from cellcanvas_core import cli
 from cellcanvas_core.features.extract import KINDS, _write
-from cellcanvas_core.project import MIN_SCORE, Project, pick_cells, read_tomogram
+from cellcanvas_core.project import (
+    MIN_SCORE,
+    Project,
+    pick_cells,
+    read_coordinates,
+    read_tomogram,
+)
 
 # from mrcfile, with recent NumPy versions
 pytestmark = pytest.mark.filterwarnings("ignore:Setting the :DeprecationWarning")
@@ -275,3 +281,167 @@ def test_command_line(project, tmp_path, capsys):
     assert cli.main(["info", str(tmp_path / "none")]) == 1
     with pytest.raises(SystemExit):
         cli.main(["create", new, "--class", "a:blob"])
+
+
+def predict(project, name="one", **options):
+    manager = project.manager()
+    manager.fit()
+    manager.predict_to_segmentation(project.dataset(name), **options)
+    return manager
+
+
+def test_edit_a_class(project):
+    paint(project, "one", [9, 10])
+    predict(project)
+    changed = project.edit_class(
+        "ball", name="ribosome", color="#123456", min_score=1.0
+    )
+    assert Project(project.path).get_class("Ribosome") == changed
+    assert {p["class"] for p in project.picks("one")} == {"ribosome"}
+    assert project.picks("one", None) == []  # the cutoff of the class
+    assert project.edit_class(1, color="#000000").label == 1
+    for key, changes, message in (
+        ("ribosome", {"name": "slab"}, "already"),
+        ("ribosome", {"color": "red"}, "#rrggbb"),
+        ("ribosome", {"min_score": 2}, "between"),
+        ("background", {"name": "x"}, "background"),
+        ("slab", {"diameter": 10}, "Only particles"),
+        ("slab", {"label": 9}, "label"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            project.edit_class(key, **changes)
+    with pytest.raises(KeyError, match="No class"):
+        project.edit_class("nothing", name="x")
+
+
+def test_removing_a_class_removes_its_paint_and_particles(project):
+    paint(project, "one", [9, 10])
+    predict(project)
+    assert set(project.painted("one")) == {1, 2, 3}
+    slab = project.painted("one")[3]
+    project.remove_class("ball")
+    assert project.painted("one")[3] == slab
+    assert set(project.painted("one")) == {1, 3}
+    assert not (project.preview("one").segmentation[:] == 2).any()
+    assert project.picks("one") == []
+    assert [c.label for c in project.classes] == [1, 3]
+    predict(project)  # the rest still trains
+    with pytest.raises(ValueError, match="background"):
+        project.remove_class("background")
+
+
+def test_a_removed_tomogram_is_kept(project, tmp_path):
+    paint(project, "one", [9])
+    kept = project.remove_tomogram("one")
+    assert project.tomograms == []
+    assert kept.parent == project.path / "removed"
+    assert (kept / "painting.zarr").is_dir()
+    for _ in range(2):  # the name is free again
+        project.add_tomogram(tmp_path / "one.npy", voxel_size=VOXEL)
+        assert project.remove_tomogram("one").is_dir()
+
+
+def test_painted_counts_follow_the_paint(project):
+    assert project.painted("one") == {}
+    paint(project, "one", [9])
+    values, counts = np.unique(truth()[9], return_counts=True)
+    expected = dict(zip(values.tolist(), counts.tolist(), strict=True))
+    assert project.painted("one") == expected
+    project.preview("one").labels[9] = 0
+    assert project.painted("one") == {}
+
+
+def test_outdated_predictions(project):
+    paint(project, "one", [9, 10])
+    assert not project.outdated("one")
+    manager = project.manager()
+    manager.fit()
+    manager.predict_to_segmentation(project.dataset("one"))
+    assert not project.outdated("one")
+    paint(project, "one", [11])
+    assert project.outdated("one")
+    project.write_picks("one", project.picks("one")[:1])
+    assert project.outdated("one")  # editing particles does not renew it
+    assert len(project.picks("one")) == 1
+    # paint added after training is not in this prediction
+    manager.predict_to_segmentation(project.dataset("one"))
+    assert project.outdated("one")
+
+
+def test_progress_and_stop(project):
+    paint(project, "one", [9, 10])
+    seen = []
+    manager = predict(project, progress=seen.append)
+    assert seen == sorted(seen) and seen[-1] == 1.0
+    assert project.predicted("one")
+
+    class Stop(Exception):
+        pass
+
+    def stop(fraction):
+        raise Stop
+
+    segmentation = project.preview("one").segmentation
+    segmentation[:] = 0
+    with pytest.raises(Stop):
+        manager.predict_to_segmentation(
+            project.dataset("one"), progress=stop, first=SHAPE[0] - 1
+        )
+    assert not project.predicted("one")
+    # the slice asked for came first
+    assert segmentation[-1].all() and not segmentation[0].any()
+    manager.predict_to_segmentation(project.dataset("one"))
+    assert project.predicted("one")
+
+
+def test_a_stopped_import_leaves_no_tomogram(project, tmp_path):
+    def stop(fraction):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        project.add_tomogram(
+            tmp_path / "one.npy", name="two", voxel_size=VOXEL, progress=stop
+        )
+    assert project.tomograms == ["one"]
+    project.add_tomogram(tmp_path / "one.npy", name="two", voxel_size=VOXEL)
+    assert project.tomograms == ["one", "two"]
+
+
+def test_painting_known_particles(project, tmp_path):
+    pytest.importorskip("mrcfile")
+    paint(project, "one", [9, 10])
+    predict(project)
+    project.export("one", tmp_path / "out", masks=True)
+    picks = project.picks("one", None)
+    places = [(p["z"], p["y"], p["x"]) for p in picks]
+    star = read_coordinates(tmp_path / "out" / "one_ball.star", "one")
+    np.testing.assert_allclose(star, places, atol=0.02)
+    table = read_coordinates(tmp_path / "out" / "one_picks.csv")
+    np.testing.assert_allclose(table[: len(places)], places, atol=0.02)
+    assert (tmp_path / "out" / "one_ball_mask.mrc").exists()
+
+    before = project.preview("one").labels[:]
+    assert project.paint_balls("one", "ball", [*places, (500, 0, 0)]) == 2
+    after = project.preview("one").labels[:]
+    np.testing.assert_array_equal(after[before > 0], before[before > 0])
+    assert (after == 2)[truth() == 2].mean() > 0.8
+    assert (truth() == 2)[after == 2].mean() > 0.7
+    with pytest.raises(ValueError, match="diameter"):
+        project.paint_balls("one", "slab", places)
+    (tmp_path / "bad.csv").write_text("a,b\n1,2\n")
+    with pytest.raises(ValueError, match="no z, y, x column"):
+        read_coordinates(tmp_path / "bad.csv")
+
+
+def test_new_commands(project, tmp_path, capsys):
+    path = str(project.path)
+    (tmp_path / "p.csv").write_text("z,y,x\n10,14,14\n10,26,42\n")
+    args = ["paint", path, str(tmp_path / "p.csv"), "--tomogram", "one"]
+    assert cli.main([*args, "--class", "ball"]) == 0
+    assert "Painted 2 of 2" in capsys.readouterr().out
+    assert cli.main([*args, "--class", "nothing"]) == 1
+    assert "No class" in capsys.readouterr().err
+    assert cli.main(["info", path]) == 0
+    assert "ready, painted" in capsys.readouterr().out
+    assert cli.main(["remove", path, "one"]) == 0
+    assert project.tomograms == []

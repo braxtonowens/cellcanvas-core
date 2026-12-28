@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 READOUT = 4  # y/x voxels of the resampled tile per output cell
 MAX_VOXELS = 1.0e9  # resampled voxels embedded at once: larger volumes go in z slabs
+SMALLER_TILES = (320, 256, 192)  # in-plane, tried when memory runs out
 MARGIN = 48  # extra slices on both sides of a slab
 
 
@@ -98,6 +99,41 @@ def _tiles(n, tile, overlap):
         starts.append(n - tile)
     middle = [(a + tile + b) / 2 for a, b in pairwise(starts)]
     return list(zip(starts, [0, *middle], [*middle, n], strict=True))
+
+
+def _out_of_memory(error):
+    """Whether an error means that the GPU memory ran out.
+
+    TorchScript reports it as a plain RuntimeError, and after a driver update
+    without a reboot PyTorch fails while composing the message.
+    """
+    text = str(error)
+    return isinstance(error, torch.OutOfMemoryError) or (
+        isinstance(error, RuntimeError)
+        and ("out of memory" in text or "nvmlInit" in text or "NVML_SUCCESS" in text)
+    )
+
+
+def _embed_fitting(module, config, *args):
+    """`_embed` with the largest tiles that fit; also returns their size.
+
+    Other programs may use most of the GPU. Smaller tiles see less context,
+    which changes the features slightly.
+    """
+    full = config["tile"]
+    tiles = [full, *([full[0], n, n] for n in SMALLER_TILES if n < full[1])]
+    for tile in tiles:
+        try:
+            return _embed(module, {**config, "tile": tile}, *args), tile
+        except (torch.OutOfMemoryError, RuntimeError) as error:
+            if not _out_of_memory(error):
+                raise
+        # outside of the except block, whose error holds on to the tensors
+        torch.cuda.empty_cache()
+    raise MemoryError(
+        "The GPU has too little free memory. Close other programs that use it, "
+        "and try again."
+    )
 
 
 @torch.no_grad()
@@ -191,7 +227,9 @@ def student_features(module, config, volume, voxel_size, stride, device, progres
     factor = voxel_size / config["voxel_size"]
     per_slice = factor**3 * ny * nx
     if nz * per_slice <= MAX_VOXELS:
-        return _embed(module, config, volume, zs, ys, xs, voxel_size, device, progress)
+        return _embed_fitting(
+            module, config, volume, zs, ys, xs, voxel_size, device, progress
+        )[0]
     core = max(16, int(MAX_VOXELS / per_slice) - 2 * MARGIN)
     out = None
     for a in range(0, nz, core):
@@ -200,11 +238,12 @@ def student_features(module, config, volume, voxel_size, stride, device, progres
         if not len(inside):
             continue
         low, high = max(0, a - MARGIN), min(nz, b + MARGIN)
-        part = _embed(
+        part, tile = _embed_fitting(
             module, config, volume[low:high], zs[inside] - low, ys, xs, voxel_size,
             device,
             (lambda f, a=a, b=b: progress((a + f * (b - a)) / nz)) if progress else None,
         )  # fmt: skip
+        config = {**config, "tile": tile}  # do not try the larger ones again
         if out is None:
             out = np.zeros((part.shape[0], len(zs), len(ys), len(xs)), np.float16)
         out[:, inside] = part

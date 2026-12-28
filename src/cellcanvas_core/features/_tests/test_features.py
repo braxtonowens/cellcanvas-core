@@ -79,6 +79,33 @@ def test_z_slabs_match_the_whole_volume(tmp_path, monkeypatch):
     assert fractions == sorted(fractions) and fractions[-1] == 1
 
 
+@pytest.mark.parametrize("message", ["CUDA out of memory.", "NVML_SUCCESS == x ASSERT"])
+def test_smaller_tiles_when_memory_runs_out(tmp_path, monkeypatch, message):
+    write_model(tmp_path / "m.pt")
+    module, config = students.load_student(tmp_path / "m.pt", "cpu")
+    volume = np.random.default_rng(0).random((20, 90, 90)).astype("f4")
+    whole = students.student_features(module, config, volume, 10.0, 4, "cpu")
+    sizes, limit = [], 48
+
+    def small_gpu(x):
+        sizes.append(x.shape[-1])
+        if x.shape[-1] > limit:
+            raise RuntimeError(message)
+        return module(x)
+
+    monkeypatch.setattr(students, "SMALLER_TILES", (56, 48, 40))
+    small = students.student_features(small_gpu, config, volume, 10.0, 4, "cpu")
+    np.testing.assert_allclose(small, whole, atol=0.005)
+    assert sizes[:3] == [64, 56, 48] and set(sizes[2:]) == {48}
+    assert config["tile"] == list(TILE)
+    limit = 8
+    with pytest.raises(MemoryError, match="Close other programs"):
+        students.student_features(small_gpu, config, volume, 10.0, 4, "cpu")
+    message = "something else"
+    with pytest.raises(RuntimeError, match="something else"):
+        students.student_features(small_gpu, config, volume, 10.0, 4, "cpu")
+
+
 def test_filters_match_skimage():
     feature = pytest.importorskip("skimage.feature")
     rng = np.random.default_rng(0)

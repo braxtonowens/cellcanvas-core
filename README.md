@@ -37,13 +37,17 @@ of all of them.
     # paint in napari: the "CellCanvas Project" widget of napari-cellcanvas
     cellcanvas predict demo                       # trains on all paint, predicts all
     cellcanvas export demo --out results          # MRC labels, CSV and STAR particles
+    cellcanvas paint demo known.star --tomogram TS_001 --class ribosome
+                                                  # start from known positions
 
 - **Particle** classes are compact, repeated objects. Give their diameter in
   angstrom to get ranked particle positions. **Region** classes are membranes,
   filaments and organelles.
 - Always paint some background: the model needs examples of it.
 - Tomograms are expected with dark density; use `--invert` otherwise.
-- Computing features needs an NVIDIA GPU with 16 GB and takes about half a
+- Computing features needs an NVIDIA GPU, best with 11 GB free. With less, down
+  to about 6 GB, smaller tiles are used, which changes the region features
+  slightly. It takes about half a
   minute for 180 x 630 x 630 voxels, ten minutes for 1000 x 928 x 960 (on an
   A100, voxels of 10 to 13.5 angstrom). The networks work at 10 angstrom, so
   much larger voxels are upsampled and take longer. The two network files,
