@@ -50,9 +50,11 @@ of all of them.
   slightly. It takes about half a
   minute for 180 x 630 x 630 voxels, ten minutes for 1000 x 928 x 960 (on an
   A100, voxels of 10 to 13.5 angstrom). The networks work at 10 angstrom, so
-  much larger voxels are upsampled and take longer. The two network files,
-  `particle.pt` and `region.pt`, are read from `~/.cache/cellcanvas/models`, or from the
-  folder in `CELLCANVAS_MODELS`.
+  much larger voxels are upsampled and take longer. The two network files
+  (180 MB) are downloaded from Hugging Face on first use, to
+  `~/.cache/cellcanvas/models`. While that repository is private, ask for access and run
+  `hf auth login` once. For a machine without internet, copy `particle.pt` and
+  `region.pt` there, or set `CELLCANVAS_MODELS` to a folder that holds them.
 - Features take about 1 GB for a 180 x 630 x 630 tomogram.
 - A project holds no absolute paths: compute features on a cluster and copy the
   folder to a workstation to paint.

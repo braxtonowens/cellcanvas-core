@@ -8,8 +8,11 @@ holds ``tile`` (z, y, x), ``overlap`` (z, y, x), ``voxel_size`` (angstrom) and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import tempfile
+from importlib.util import find_spec
 from itertools import pairwise
 from pathlib import Path
 
@@ -17,26 +20,90 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+MODEL_REPO = "braxtonowens/cellcanvas-features"  # on Hugging Face
+MODEL_REVISION = "39c640385561649007b6b5bbe2d4c412190bde01"  # commit: a later upload changes nothing here
+MODEL_SHA256 = {
+    "particle": "86bced68049b080c5719b850d501fa04b316a2871bfd34b9afa56b4a0c70dddb",
+    "region": "002a46eeeacb093b56a5dd03c84e30692d2dce50999c25a2cfaa45e16971eb9d",
+}
 READOUT = 4  # y/x voxels of the resampled tile per output cell
 MAX_VOXELS = 1.0e9  # resampled voxels embedded at once: larger volumes go in z slabs
 SMALLER_TILES = (320, 256, 192)  # in-plane, tried when memory runs out
 MARGIN = 48  # extra slices on both sides of a slab
 
 
-def model_path(name, models=None):
-    """The file of a named model.
+def _model_folder():
+    return Path.home() / ".cache" / "cellcanvas" / "models"
+
+
+def find_model(name, models=None):
+    """Where the file of a named model is or would be, and whether it is there.
 
     Looked up in ``models``, else in the directory ``$CELLCANVAS_MODELS``,
     else in ``~/.cache/cellcanvas/models``.
     """
-    folder = models or os.environ.get("CELLCANVAS_MODELS")
-    folder = Path(folder or Path.home() / ".cache" / "cellcanvas" / "models")
+    folder = Path(models or os.environ.get("CELLCANVAS_MODELS") or _model_folder())
     path = folder.expanduser() / f"{name}.pt"
-    if not path.is_file():
+    return path, path.is_file()
+
+
+def downloadable(path):
+    """Whether a missing model file would be downloaded: only the default ones."""
+    return path.parent == _model_folder() and find_spec("huggingface_hub") is not None
+
+
+def model_path(name, models=None):
+    """The file of a named model, downloaded on first use.
+
+    See `find_model` for where it is looked up. Only a file missing from the
+    default folder is downloaded, from `MODEL_REPO` on Hugging Face.
+    """
+    path, found = find_model(name, models)
+    if found:
+        return path
+    if path.parent != _model_folder():
         raise FileNotFoundError(
-            f"No {name} model at {path}. Put the CellCanvas model files in that "
-            "folder, or set CELLCANVAS_MODELS to the folder that holds them."
+            f"No {name} model at {path}. Put it there, or unset CELLCANVAS_MODELS "
+            "to have it downloaded."
         )
+    return _download(name, path)
+
+
+def _download(name, path):
+    """Fetch the pinned version of a model file and check its contents."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import (
+        GatedRepoError,
+        HfHubHTTPError,
+        LocalEntryNotFoundError,
+        RepositoryNotFoundError,
+    )
+
+    where = f"huggingface.co/{MODEL_REPO}"
+    by_hand = f"or put {path.name} in {path.parent}."
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".download-") as folder:
+        try:
+            file = hf_hub_download(
+                MODEL_REPO, path.name, revision=MODEL_REVISION, local_dir=folder
+            )
+        except (RepositoryNotFoundError, GatedRepoError) as error:
+            raise PermissionError(
+                f"No access to the {name} model at {where}. Ask its owner for "
+                f"access and log in with: hf auth login, {by_hand}"
+            ) from error
+        except (LocalEntryNotFoundError, HfHubHTTPError, OSError) as error:
+            raise ConnectionError(
+                f"Could not download the {name} model from {where}. Check the "
+                f"internet connection, {by_hand}"
+            ) from error
+        with open(file, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != MODEL_SHA256[name]:
+            raise ValueError(
+                f"The downloaded {name} model is damaged. Try again, {by_hand}"
+            )
+        os.replace(file, path)  # in one step: never half a file
     return path
 
 

@@ -1,6 +1,8 @@
 """Feature extraction, with a stand-in network that averages 4 x 4 pixels."""
 
+import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,7 +13,7 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 from cellcanvas_core.features import extract_features, filters, students  # noqa: E402
-from cellcanvas_core.features.extract import missing_kinds  # noqa: E402
+from cellcanvas_core.features.extract import missing_kinds, readiness  # noqa: E402
 
 TILE = (16, 64, 64)
 
@@ -181,3 +183,54 @@ def test_problems_are_reported_before_any_work(tmp_path, models, monkeypatch):
     assert not path.exists()
     with pytest.raises(ValueError, match="constant"):
         extract_features(volume * 0, 10.0, path, models=models, device="cpu")
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    """An empty model folder, and a stand-in for Hugging Face."""
+    hub = pytest.importorskip("huggingface_hub")
+    folder = tmp_path / "cache"
+    monkeypatch.delenv("CELLCANVAS_MODELS", raising=False)
+    monkeypatch.setattr(students, "_model_folder", lambda: folder)
+    state = {"content": b"model", "error": None, "calls": []}
+
+    def download(repo, name, revision, local_dir):
+        state["calls"].append((repo, name, revision))
+        if state["error"]:
+            raise state["error"]
+        path = Path(local_dir) / name
+        path.write_bytes(state["content"])
+        return str(path)
+
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    digest = hashlib.sha256(b"model").hexdigest()
+    monkeypatch.setattr(students, "MODEL_SHA256", {"region": digest})
+    return folder, state
+
+
+def test_a_missing_model_is_downloaded_once(hub):
+    folder, state = hub
+    for _ in range(2):
+        path = students.model_path("region")
+        assert path == folder / "region.pt" and path.read_bytes() == b"model"
+    version = (students.MODEL_REPO, "region.pt", students.MODEL_REVISION)
+    assert state["calls"] == [version]
+    assert [p.name for p in folder.iterdir()] == ["region.pt"]
+
+
+def test_failed_downloads_leave_nothing(hub, tmp_path):
+    folder, state = hub
+    state["content"] = b"half"
+    with pytest.raises(ValueError, match="damaged"):
+        students.model_path("region")
+    state["error"] = OSError("no network")
+    with pytest.raises(ConnectionError, match="internet"):
+        students.model_path("region")
+    assert list(folder.iterdir()) == []
+    # a folder that was asked for is not filled
+    with pytest.raises(FileNotFoundError, match="No region model"):
+        students.model_path("region", tmp_path)
+    assert len(state["calls"]) == 2
+    assert students.downloadable(folder / "region.pt")
+    assert "No particle model" in readiness(tmp_path)[1]
+    assert "No particle model" not in str(readiness()[1])

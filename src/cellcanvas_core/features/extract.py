@@ -68,11 +68,10 @@ def readiness(models=None):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         gpu = torch.cuda.get_device_name() if gpu_works() else None
-    try:
-        for kind in _MODELS:
-            students.model_path(kind, models)
-    except FileNotFoundError as error:
-        return gpu, str(error)
+    for kind in _MODELS:
+        path, found = students.find_model(kind, models)
+        if not found and not students.downloadable(path):
+            return gpu, f"No {kind} model at {path}"
     caught = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     return gpu, str(caught[-1].message) if caught and gpu is None else None
 
